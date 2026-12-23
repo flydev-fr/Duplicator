@@ -519,6 +519,19 @@ class Duplicator extends WireData implements Module, ConfigurableModule
     $fileinfo['zipfile'] = $options['folder'] . $options['filename'];
     $fileinfo['zipname'] = basename($fileinfo['zipfile']);
     $zipinfo = $this->zipData2($fileinfo['zipfile'], $root, $options); //ATO: Use reworked implementation
+    if ($zipinfo['closeError'] !== null) {
+      // a file that shrinks or disappears while it is being archived (a module upgrade, a
+      // deployment, a log being pruned) makes ZipArchive drop everything added since the last
+      // flush. That is over quickly, so build the archive once more from the start.
+      DUP_Logs::log("- the package could not be written ({$zipinfo['closeError']}), a file may have changed during the backup: building it again.");
+      $this->deleteIncompleteZip($fileinfo['zipfile']);
+      $zipinfo = $this->zipData2($fileinfo['zipfile'], $root, $options);
+      if ($zipinfo['closeError'] !== null) {
+        DUP_Logs::log("- the package could not be written the second time either ({$zipinfo['closeError']}).");
+        // with zip_flush_mbytes set, the parts flushed before the error are still there
+        $this->deleteIncompleteZip($fileinfo['zipfile']);
+      }
+    }
     $fileinfo['structure'] = $zipinfo['zipfile'];
 
     if (!file_exists($fileinfo['structure'])) {
@@ -529,6 +542,17 @@ class Duplicator extends WireData implements Module, ConfigurableModule
     }
 
     return $zipinfo;
+  }
+
+  /**
+   * Remove a ZIP that could not be completed. Its log is kept, to see what was being archived.
+   *
+   * @param string $zipfile
+   */
+  protected function deleteIncompleteZip($zipfile)
+  {
+    clearstatcache(true, $zipfile);
+    if (is_file($zipfile)) unlink($zipfile);
   }
 
   /*
@@ -906,6 +930,9 @@ class Duplicator extends WireData implements Module, ConfigurableModule
    * To avoid lengthy operation on ZipArchive::close, the archive is flushed
    * after some 100MBytes.
    *
+   * The returned 'closeError' is null, or the reason why the ZIP could not be written: it is
+   * then missing or incomplete, and must not be used.
+   *
    */
   public function zipData2($zipfile, $rootDirectory, array $options = array())
   {
@@ -967,7 +994,7 @@ class Duplicator extends WireData implements Module, ConfigurableModule
 
     $zipLog->setExcludes($options['exclude'], $options['extension']);
 
-    $ret = ['files' => [], 'errors' => []];
+    $ret = ['files' => [], 'errors' => [], 'zipfile' => $zipfile, 'closeError' => null];
 
     $totalFiles = 0;
     $totalDirectories = 0;
@@ -1075,7 +1102,11 @@ class Duplicator extends WireData implements Module, ConfigurableModule
               $fragmentBytes += $fileSize;
               if (($this->zip_flush_mbytes > 0) && ($fragmentBytes >= /* self::DUP_ZIP_FLUSH_MBYTES */ $this->zip_flush_mbytes * 1024 * 1024)) {
                 $zipLog->verbose("CLOSING ZIP: {$zipfile}");
-                $zip->close();
+                if (!$this->closeZip($zip)) {
+                  $ret['closeError'] = $this->zipError($zip);
+                  $zipLog->log("ZIP NOT WRITTEN: {$ret['closeError']}");
+                  return $ret;
+                }
                 $zipLog->verbose("OPENING ZIP: {$zipfile}");
                 if ($zip->open($zipfile) !== true) {
                   throw new WireException("Unable to re-open ZIP: $zipfile");
@@ -1120,11 +1151,40 @@ class Duplicator extends WireData implements Module, ConfigurableModule
     }
 
     $zipLog->log("CLOSING ZIP: {$zipfile}");
-    $zip->close();
-    $ret['zipfile'] = $zipfile;
+    if (!$this->closeZip($zip)) {
+      $ret['closeError'] = $this->zipError($zip);
+      $zipLog->log("ZIP NOT WRITTEN: {$ret['closeError']}");
+    }
     $zipLog = null; // Clean up instance
 
     return ($ret);
+  }
+
+  /**
+   * Write what was added to the ZIP: files are only read at this point, not by addFile()
+   *
+   * @param \ZipArchive $zip
+   * @return bool
+   */
+  protected function closeZip(\ZipArchive $zip)
+  {
+    return $zip->close();
+  }
+
+  /**
+   * Why closeZip() failed. Older PHP versions cannot tell once the ZIP is closed.
+   *
+   * @param \ZipArchive $zip
+   * @return string
+   */
+  protected function zipError(\ZipArchive $zip)
+  {
+    try {
+      $error = @$zip->getStatusString();
+    } catch (\Throwable $e) {
+      $error = '';
+    }
+    return $error ? $error : 'unknown error';
   }
 
   public function zipData($zipfile, $files, array $options = array())

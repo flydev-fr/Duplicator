@@ -1160,7 +1160,8 @@ input:focus, select:focus { outline: none; border-color: var(--accent); box-shad
 
       $dsn = "mysql:dbname=$values[dbName];host=$values[dbHost];port=$values[dbPort]";
       $driver_options = array(
-        \PDO::MYSQL_ATTR_INIT_COMMAND => "SET NAMES 'UTF8'",
+        // dbCharset is 'utf8' or 'utf8mb4' here (see above)
+        \PDO::MYSQL_ATTR_INIT_COMMAND => "SET NAMES '$values[dbCharset]'",
         \PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION
       );
 
@@ -1204,7 +1205,12 @@ input:focus, select:focus { outline: none; border-color: var(--accent); box-shad
       }
     }
 
-    $ret = $this->importSQL($database, $_SESSION['sqlfile']);
+    // what differs from the dump is converted during the import
+    $detected = $this->detectSqlDefaults($_SESSION['sqlfile']);
+    $options['convertEngine'] = $options['dbEngine'] !== $detected['dbEngine'];
+    $options['convertCharset'] = $options['dbCharset'] !== $detected['dbCharset'];
+
+    $ret = $this->importSQL($database, $_SESSION['sqlfile'], $options);
 
     $this->rootPath = $_SESSION['rootpath'];
 
@@ -1222,6 +1228,8 @@ input:focus, select:focus { outline: none; border-color: var(--accent); box-shad
         'dbUser' => $values['dbUser'],
         'dbPass' => $values['dbPass'],
         'dbPort' => $values['dbPort'],
+        'dbCharset' => $options['dbCharset'],
+        'dbEngine' => $options['dbEngine'],
       );
       $httpHost = isset($_SERVER['HTTP_HOST']) ? strtolower($_SERVER['HTTP_HOST']) : '';
       if (!$this->isValidHost($httpHost)) {
@@ -1230,15 +1238,24 @@ input:focus, select:focus { outline: none; border-color: var(--accent); box-shad
       }
 
       $content = '';
+      $written = array();
       foreach ($lines as $line) {
         $name = preg_match('/^\$config->(\w+)\s*=/', $line, $m) ? $m[1] : '';
         if (isset($settings[$name])) {
+          $written[$name] = true;
           $content .= '$config->' . $name . ' = ' . var_export((string) $settings[$name], true) . ";\n";
         } elseif ($name === 'httpHosts' && $httpHost !== null) {
           $content .= '$config->httpHosts = array(' . var_export($httpHost, true) . ");\n";
         } else {
           $content .= $line . "\n";
         }
+      }
+      // a config.php without these lines uses ProcessWire's defaults (utf8, MyISAM)
+      if (!isset($written['dbCharset']) && $options['dbCharset'] !== 'utf8') {
+        $content .= '$config->dbCharset = ' . var_export($options['dbCharset'], true) . ";\n";
+      }
+      if (!isset($written['dbEngine']) && $options['dbEngine'] !== 'MyISAM') {
+        $content .= '$config->dbEngine = ' . var_export($options['dbEngine'], true) . ";\n";
       }
       file_put_contents($configphp, $content);
       $this->ok("Config.php updated: " . htmlspecialchars($configphp, ENT_QUOTES, 'UTF-8') . ".");
@@ -1318,6 +1335,49 @@ input:focus, select:focus { outline: none; border-color: var(--accent); box-shad
   }
 
   /**
+   * Rewrite a CREATE TABLE statement for the selected engine and charset
+   *
+   * Only the utf8 family (utf8, utf8mb3, utf8mb4) is converted: an ascii or latin1 column stays as it is.
+   *
+   * @param string $sql
+   * @param array $options dbEngine, dbCharset, convertEngine, convertCharset
+   * @return string
+   *
+   */
+  public function convertCreateTable($sql, array $options)
+  {
+    $engine = $options['dbEngine'];
+    $charset = strtolower($options['dbCharset']);
+
+    if (!empty($options['convertEngine'])) {
+      $sql = preg_replace('/\bENGINE=\w+/i', "ENGINE=$engine", $sql);
+    }
+
+    if (!empty($options['convertCharset'])) {
+      $sql = preg_replace('/\b(CHARSET=|CHARACTER SET[ =])utf8(?:mb3|mb4)?\b/i', '${1}' . $charset, $sql);
+      $sql = preg_replace_callback('/\b(COLLATE[ =])utf8(?:mb3|mb4)?_(\w+)/i', function ($m) use ($charset) {
+        $name = strtolower($m[2]);
+        if ($charset === 'utf8' && strpos($name, '0900') === 0) {
+          // the 0900 collations only exist for utf8mb4
+          $name = $name === '0900_ai_ci' ? 'general_ci' : 'bin';
+        }
+        return $m[1] . $charset . '_' . $name;
+      }, $sql);
+    }
+
+    // index prefix lengths (`col`(255)) must fit the key size: 4 bytes a character in utf8mb4.
+    // Column sizes are left alone.
+    if ($charset === 'utf8mb4') {
+      $max = strtolower($engine) === 'innodb' ? 191 : 250;
+      $sql = preg_replace_callback('/`\((\d+)\)/', function ($m) use ($max) {
+        return '`(' . min((int) $m[1], $max) . ')';
+      }, $sql);
+    }
+
+    return $sql;
+  }
+
+  /**
    * Import profile SQL dump
    *
    * @param \PDO $database
@@ -1331,28 +1391,24 @@ input:focus, select:focus { outline: none; border-color: var(--accent); box-shad
     $defaults = array(
       'dbEngine' => 'MyISAM',
       'dbCharset' => 'utf8',
+      'convertEngine' => false,
+      'convertCharset' => false,
     );
     $options = array_merge($defaults, $options);
     if (self::TEST_MODE) return;
     $restoreOptions = array();
-    $replace = array();
-    if ($options['dbEngine'] != 'MyISAM') {
-      $replace['ENGINE=MyISAM'] = "ENGINE=$options[dbEngine]";
+    if ($options['convertEngine']) {
       $this->warn("Engine changed to '$options[dbEngine]', please keep an eye out for issues.");
     }
-    if ($options['dbCharset'] != 'utf8') {
-      $replace['CHARSET=utf8'] = "CHARSET=$options[dbCharset]";
-      if (strtolower($options['dbCharset']) === 'utf8mb4') {
-        if (strtolower($options['dbEngine']) === 'innodb') {
-          $replace['(255)'] = '(191)';
-          $replace['(250)'] = '(191)';
-        } else {
-          $replace['(255)'] = '(250)'; // max ley length in utf8mb4 is 1000 (250 * 4)
-        }
-      }
+    if ($options['convertCharset']) {
       $this->warn("Character set has been changed to '$options[dbCharset]', please keep an eye out for issues.");
     }
-    if (count($replace)) $restoreOptions['findReplaceCreateTable'] = $replace;
+    if ($options['convertEngine'] || $options['convertCharset']) {
+      $installer = $this;
+      $restoreOptions['createTableCallback'] = function ($sql) use ($installer, $options) {
+        return $installer->convertCreateTable($sql, $options);
+      };
+    }
 
     $backup = new WireDatabaseBackup();
     $backup->setDatabase($database);
@@ -1483,6 +1539,10 @@ class WireDatabaseBackup
     'findReplaceCreateTable' => array(
       // Example: 'DEFAULT CHARSET=latin1;' => 'DEFAULT CHARSET=utf8;',
     ),
+
+    // callable that gets each create table statement and returns it changed (not supported by exec/mysql)
+    'createTableCallback' => null,
+
     // EXEC MODE IS CURRRENTLY EXPERIMENTAL AND NOT RECOMMEND FOR USE YET
     // if true, we will try to use mysql via exec first (faster). if false, we won't attempt that.
     'exec' => false,
@@ -2189,6 +2249,9 @@ class WireDatabaseBackup
         if (strpos($line, $find) === false) continue;
         $line = str_replace($find, $replace, $line);
       }
+      if ($command === 'CREATE' && $options['createTableCallback']) {
+        $line = call_user_func($options['createTableCallback'], $line);
+      }
       try {
         $this->executeQuery($line, $options);
         if ($command === 'INSERT') $numInserts++;
@@ -2562,7 +2625,8 @@ class WireDatabaseBackup
         !empty($options['tables']) ||
         !empty($options['allowDrop']) ||
         !empty($options['findReplace']) ||
-        !empty($options['findReplaceCreateTable'])
+        !empty($options['findReplaceCreateTable']) ||
+        !empty($options['createTableCallback'])
       ) {
         return false;
       }

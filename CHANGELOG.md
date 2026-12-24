@@ -1,3 +1,12 @@
+## [1.6.4](https://github.com/flydev-fr/Duplicator/compare/v1.6.3...v1.6.4) (2026-12-24)
+
+
+### Bug Fixes
+
+* Build the package again when a file changes during the backup ([a2eb877](https://github.com/flydev-fr/Duplicator/commit/a2eb877bab1687c9b7127ec8dabfccdb9579fe49))
+
+
+
 ## [1.6.3](https://github.com/flydev-fr/Duplicator/compare/v1.6.2...v1.6.3) (2026-11-21)
 
 
@@ -54,10 +63,6 @@
 * Sober installer design with the Duplicator and ProcessWire logos ([b5afd66](https://github.com/flydev-fr/Duplicator/commit/b5afd660d32103286abcede9fd21910783d4fcd3))
 * Square corners in the installer, like ProcessWire ([1ad55a7](https://github.com/flydev-fr/Duplicator/commit/1ad55a757df944e46a86e4cb32ced62ee9dc630e))
 * Take the colours from the ProcessWire admin theme ([9d3bea6](https://github.com/flydev-fr/Duplicator/commit/9d3bea68c88200da4e2d98ce40fab13f5224b159))
-
-
-
-## [1.5.5](https://github.com/flydev-fr/Duplicator/compare/v1.5.4...v1.5.5) (2026-11-17)
 
 
 

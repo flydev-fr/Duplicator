@@ -1050,11 +1050,13 @@ input:focus, select:focus { outline: none; border-color: var(--accent); box-shad
     if (!isset($values['dbPort'])) $values['dbPort'] = ini_get("mysqli.default_port");
     if (!isset($values['dbUser'])) $values['dbUser'] = ini_get("mysqli.default_user");
     if (!isset($values['dbPass'])) $values['dbPass'] = ini_get("mysqli.default_pw");
-    if (!isset($values['dbEngine'])) $values['dbEngine'] = 'MyISAM';
+    // preselect the engine and charset the dump was made with
+    $detected = $this->detectSqlDefaults($_SESSION['sqlfile']);
+    if (!isset($values['dbEngine'])) $values['dbEngine'] = $detected['dbEngine'] ? $detected['dbEngine'] : 'MyISAM';
 
     if (!$values['dbHost']) $values['dbHost'] = 'localhost';
     if (!$values['dbPort']) $values['dbPort'] = 3306;
-    if (!isset($values['dbCharset']) || empty($values['dbCharset'])) $values['dbCharset'] = 'utf8';
+    if (!isset($values['dbCharset']) || empty($values['dbCharset'])) $values['dbCharset'] = $detected['dbCharset'] ? $detected['dbCharset'] : 'utf8';
 
     foreach ($values as $key => $value) {
       if (strpos($key, 'chmod') === 0) {
@@ -1083,11 +1085,46 @@ input:focus, select:focus { outline: none; border-color: var(--accent); box-shad
     echo "</select></label>";
     echo "</div>";
 
+    if ($detected['dbCharset'] || $detected['dbEngine']) {
+      $found = implode(', ', array_filter(array($detected['dbCharset'], $detected['dbEngine'])));
+      $this->p("DB Charset and DB Engine are preselected from the database dump ($found).", "detail");
+    }
+
     $this->btn("Continue", 4);
 
     $this->p("Note: Again, after you click the button above, be patient &hellip; it may take a minute.", "detail");
   }
 
+
+  /**
+   * Find the engine and charset of the dump, from its first CREATE TABLE
+   *
+   * @param string $file SQL dump
+   * @return array dbEngine and dbCharset, each empty when not found or not offered by the installer
+   *
+   */
+  protected function detectSqlDefaults($file)
+  {
+    $found = array('dbEngine' => '', 'dbCharset' => '');
+    $fp = @fopen($file, 'rb');
+    if (!$fp) return $found;
+
+    // the closing line of a CREATE TABLE: ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 ..."
+    $n = 0;
+    while ($n++ < 2000 && ($line = fgets($fp, 65536)) !== false) {
+      if (!preg_match('/^\)\s*ENGINE=(\w+)\b.*?\bCHARSET=(\w+)/i', $line, $m)) continue;
+      $engine = strtolower($m[1]);
+      $charset = strtolower($m[2]);
+      if ($engine === 'innodb') $found['dbEngine'] = 'InnoDB';
+      else if ($engine === 'myisam') $found['dbEngine'] = 'MyISAM';
+      if ($charset === 'utf8mb4') $found['dbCharset'] = 'utf8mb4';
+      else if ($charset === 'utf8' || $charset === 'utf8mb3') $found['dbCharset'] = 'utf8';
+      break;
+    }
+    fclose($fp);
+
+    return $found;
+  }
 
   /**
    * Step 3: Save database configuration, then begin profile import
